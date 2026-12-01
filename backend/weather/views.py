@@ -1,4 +1,5 @@
 from copy import deepcopy
+import logging
 from threading import Lock
 
 from django.core.cache import cache
@@ -27,7 +28,9 @@ from .services.open_meteo import (
     WeatherProviderUnavailable,
 )
 
+logger = logging.getLogger(__name__)
 WEATHER_CACHE_TTL = 600
+WEATHER_STALE_CACHE_TTL = 3600
 _weather_cache_miss_lock = Lock()
 
 
@@ -39,19 +42,39 @@ def _weather_cache_key(latitude, longitude, days):
     )
 
 
+def _stale_weather_cache_key(key):
+    return f'{key}:stale'
+
+
 def _get_cached_weather_bundle(latitude, longitude, days):
     key = _weather_cache_key(latitude, longitude, days)
+    stale_key = _stale_weather_cache_key(key)
     bundle = cache.get(key)
     if bundle is None:
         with _weather_cache_miss_lock:
             bundle = cache.get(key)
             if bundle is None:
-                bundle = OpenMeteoClient().get_weather_bundle(
-                    latitude,
-                    longitude,
-                    days=days,
-                )
-                cache.set(key, bundle, timeout=WEATHER_CACHE_TTL)
+                try:
+                    bundle = OpenMeteoClient().get_weather_bundle(
+                        latitude,
+                        longitude,
+                        days=days,
+                    )
+                except WeatherProviderUnavailable as error:
+                    bundle = cache.get(stale_key)
+                    if bundle is None:
+                        raise
+                    logger.warning(
+                        'Serving stale weather bundle after Open-Meteo failure (%s).',
+                        type(error).__name__,
+                    )
+                else:
+                    cache.set(key, bundle, timeout=WEATHER_CACHE_TTL)
+                    cache.set(
+                        stale_key,
+                        bundle,
+                        timeout=WEATHER_STALE_CACHE_TTL,
+                    )
     return deepcopy(bundle)
 
 

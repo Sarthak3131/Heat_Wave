@@ -1,10 +1,16 @@
-from datetime import date, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from email.utils import format_datetime
+import threading
+import time
 from unittest import TestCase
 from unittest.mock import Mock
 
 import requests
+from django.test import override_settings
 
+from .services import open_meteo as open_meteo_service
 from .services.open_meteo import (
     CityNotFoundError,
     CURRENT_VARIABLES,
@@ -20,10 +26,19 @@ from .services.open_meteo import (
 
 
 class FakeResponse:
-    def __init__(self, payload=None, status_code=200, json_error=None):
+    def __init__(
+        self,
+        payload=None,
+        status_code=200,
+        json_error=None,
+        headers=None,
+        text='',
+    ):
         self.payload = payload
         self.status_code = status_code
         self.json_error = json_error
+        self.headers = headers or {}
+        self.text = text
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -39,6 +54,8 @@ class OpenMeteoClientTests(TestCase):
     def setUp(self):
         self.session = Mock()
         self.client = OpenMeteoClient(session=self.session)
+        with open_meteo_service._PROVIDER_COOLDOWN_LOCK:
+            open_meteo_service._provider_cooldown_until = 0.0
 
     def test_search_city_strips_query_and_normalizes_locations(self):
         self.session.get.return_value = FakeResponse(
@@ -343,6 +360,143 @@ class OpenMeteoClientTests(TestCase):
         self.session.get.return_value = FakeResponse(status_code=429)
         with self.assertRaises(WeatherProviderUnavailable):
             self.client.search_city('Delhi')
+
+    def test_forecast_429_logs_sanitized_body_and_respects_retry_after(self):
+        body = (
+            '{"message":"burst","api_key":"top-secret",'
+            '"token":"hidden-token","authorization":"Bearer hidden-bearer"}'
+            + ('x' * 600)
+        )
+        self.session.get.return_value = FakeResponse(
+            status_code=429,
+            headers={'Retry-After': '120'},
+            text=body,
+        )
+
+        with self.assertLogs('weather.services.open_meteo', level='WARNING') as logs:
+            with self.assertRaises(WeatherProviderUnavailable):
+                self.client.get_weather_bundle(28.6, 77.2)
+
+        message = '\n'.join(logs.output)
+        self.assertIn("Retry-After='120'", message)
+        self.assertIn('burst', message)
+        self.assertIn('[REDACTED]', message)
+        self.assertIn('...[truncated]', message)
+        self.assertNotIn('top-secret', message)
+        self.assertNotIn('hidden-token', message)
+        self.assertNotIn('hidden-bearer', message)
+        self.assertGreaterEqual(
+            open_meteo_service._provider_cooldown_until - time.monotonic(),
+            119,
+        )
+
+    def test_forecast_cooldown_blocks_repeat_requests_without_retrying(self):
+        self.session.get.return_value = FakeResponse(
+            status_code=429,
+            headers={'Retry-After': '120'},
+        )
+
+        with self.assertRaises(WeatherProviderUnavailable):
+            self.client.get_weather_bundle(28.6, 77.2)
+        with self.assertRaises(WeatherProviderUnavailable):
+            self.client.get_weather_bundle(28.6, 77.2)
+
+        self.session.get.assert_called_once()
+
+    def test_forecast_cooldown_does_not_change_city_search(self):
+        self.session.get.return_value = FakeResponse(
+            status_code=429,
+            headers={'Retry-After': '120'},
+        )
+        with self.assertRaises(WeatherProviderUnavailable):
+            self.client.get_weather_bundle(28.6, 77.2)
+
+        self.session.get.return_value = FakeResponse(
+            {
+                'results': [
+                    {'name': 'Delhi', 'latitude': 28.6, 'longitude': 77.2}
+                ]
+            }
+        )
+
+        results = self.client.search_city('Delhi')
+
+        self.assertEqual(results[0]['name'], 'Delhi')
+        self.assertEqual(self.session.get.call_count, 2)
+
+    @override_settings(OPEN_METEO_FAILURE_COOLDOWN_SECONDS=45)
+    def test_invalid_retry_after_uses_configured_cooldown(self):
+        self.session.get.return_value = FakeResponse(
+            status_code=429,
+            headers={'Retry-After': 'not-a-valid-date'},
+        )
+
+        with self.assertRaises(WeatherProviderUnavailable):
+            self.client.get_weather_bundle(28.6, 77.2)
+
+        self.assertGreaterEqual(
+            open_meteo_service._provider_cooldown_until - time.monotonic(),
+            44,
+        )
+
+    def test_http_date_retry_after_is_respected(self):
+        retry_after = format_datetime(
+            datetime.now(timezone.utc) + timedelta(seconds=120),
+            usegmt=True,
+        )
+        self.session.get.return_value = FakeResponse(
+            status_code=429,
+            headers={'Retry-After': retry_after},
+        )
+
+        with self.assertRaises(WeatherProviderUnavailable):
+            self.client.get_weather_bundle(28.6, 77.2)
+
+        self.assertGreaterEqual(
+            open_meteo_service._provider_cooldown_until - time.monotonic(),
+            118,
+        )
+
+    def test_forecast_request_is_serialized_across_clients(self):
+        active_requests = 0
+        maximum_active_requests = 0
+        state_lock = threading.Lock()
+
+        def fake_get(*args, **kwargs):
+            nonlocal active_requests, maximum_active_requests
+            with state_lock:
+                active_requests += 1
+                maximum_active_requests = max(
+                    maximum_active_requests,
+                    active_requests,
+                )
+            time.sleep(0.02)
+            with state_lock:
+                active_requests -= 1
+            return FakeResponse({})
+
+        session = Mock()
+        session.get.side_effect = fake_get
+        clients = [OpenMeteoClient(session=session) for _ in range(6)]
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            list(
+                executor.map(
+                    lambda client: client._get_json(FORECAST_URL, {}),
+                    clients,
+                )
+            )
+
+        self.assertEqual(maximum_active_requests, 1)
+
+    def test_forecast_request_recovers_after_cooldown_expires(self):
+        with open_meteo_service._PROVIDER_COOLDOWN_LOCK:
+            open_meteo_service._provider_cooldown_until = time.monotonic() - 1
+        self.session.get.return_value = FakeResponse({})
+
+        payload = self.client._get_json(FORECAST_URL, {})
+
+        self.assertEqual(payload, {})
+        self.session.get.assert_called_once()
 
     def test_server_failure_is_unavailable_and_bad_request_is_provider_error(self):
         self.session.get.return_value = FakeResponse(status_code=503)

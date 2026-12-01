@@ -149,6 +149,19 @@ CACHES = {
     }
 }
 
+try:
+    OPEN_METEO_FAILURE_COOLDOWN_SECONDS = int(
+        os.environ.get('OPEN_METEO_FAILURE_COOLDOWN_SECONDS', '60')
+    )
+except ValueError as exc:
+    raise ImproperlyConfigured(
+        'OPEN_METEO_FAILURE_COOLDOWN_SECONDS must be a non-negative integer.'
+    ) from exc
+if OPEN_METEO_FAILURE_COOLDOWN_SECONDS < 0:
+    raise ImproperlyConfigured(
+        'OPEN_METEO_FAILURE_COOLDOWN_SECONDS must be a non-negative integer.'
+    )
+
 CORS_ALLOWED_ORIGINS = _environment_list(
     'CORS_ALLOWED_ORIGINS',
     ['http://localhost:5173', 'http://127.0.0.1:5173'],

@@ -1,14 +1,34 @@
-from datetime import date, datetime
-from decimal import Decimal
-import math
-from numbers import Real
 import logging
+import math
+import re
+import threading
+import time
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from email.utils import parsedate_to_datetime
+from numbers import Real
+
 import requests
+from django.conf import settings
+
 logger = logging.getLogger(__name__)
 
 GEOCODING_URL = 'https://geocoding-api.open-meteo.com/v1/search'
 FORECAST_URL = 'https://api.open-meteo.com/v1/forecast'
 DEFAULT_TIMEOUT = (3.05, 10)
+MAX_LOGGED_ERROR_BODY = 512
+_FORECAST_REQUEST_LOCK = threading.Lock()
+_PROVIDER_COOLDOWN_LOCK = threading.Lock()
+_provider_cooldown_until = 0.0
+_SENSITIVE_VALUE_PATTERN = re.compile(
+    r'''(?i)(["']?(?:api[_-]?key|client[_-]?id|client[_-]?secret|'''
+    r'''private[_-]?key|credential|authorization|access[_-]?token|'''
+    r'''refresh[_-]?token|session[_-]?id|token|password|secret|cookie|'''
+    r'''set-cookie)["']?\s*[:=]\s*)'''
+    r'''(?:"[^"]*"|'[^']*'|[^\s,;&<}]+)'''
+)
+_URL_QUERY_PATTERN = re.compile(r'''(?i)(https?://[^\s'"<>?]+)\?[^\s'"<>]*''')
+_BEARER_PATTERN = re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*')
 HOURLY_VARIABLES = (
     'temperature_2m',
     'relative_humidity_2m',
@@ -52,6 +72,86 @@ class WeatherProviderUnavailable(WeatherServiceError):
 
 class WeatherProviderError(WeatherServiceError):
     """Raised when Open-Meteo returns an unsuccessful or invalid response."""
+
+
+def _retry_after_seconds(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        try:
+            seconds = float(value)
+        except OverflowError:
+            return None
+        return seconds if math.isfinite(seconds) else None
+
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if retry_at is None:
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
+
+def _safe_header_value(value):
+    if value is None:
+        return None
+    return ''.join(
+        character
+        for character in str(value)
+        if character.isprintable()
+    )[:128]
+
+
+def _safe_error_body(response):
+    body = response.text
+    if not isinstance(body, str):
+        return ''
+    was_truncated = len(body) > MAX_LOGGED_ERROR_BODY
+    body = body[:MAX_LOGGED_ERROR_BODY * 4]
+    body = ''.join(
+        character if character.isprintable() else ' '
+        for character in body
+    )
+    body = _URL_QUERY_PATTERN.sub(r'\1?[REDACTED]', body)
+    body = _SENSITIVE_VALUE_PATTERN.sub(r'\1[REDACTED]', body)
+    body = _BEARER_PATTERN.sub('Bearer [REDACTED]', body)
+    if len(body) > MAX_LOGGED_ERROR_BODY:
+        body = body[:MAX_LOGGED_ERROR_BODY]
+        was_truncated = True
+    if was_truncated:
+        body += '...[truncated]'
+    return body
+
+
+def _check_provider_cooldown():
+    with _PROVIDER_COOLDOWN_LOCK:
+        remaining = _provider_cooldown_until - time.monotonic()
+    if remaining > 0:
+        raise WeatherProviderUnavailable(
+            'The weather provider is temporarily unavailable. Please try again.'
+        )
+
+
+def _start_provider_cooldown(retry_after):
+    global _provider_cooldown_until
+
+    cooldown = _retry_after_seconds(retry_after)
+    if cooldown is None:
+        cooldown = max(
+            0.0,
+            float(settings.OPEN_METEO_FAILURE_COOLDOWN_SECONDS),
+        )
+    with _PROVIDER_COOLDOWN_LOCK:
+        _provider_cooldown_until = max(
+            _provider_cooldown_until,
+            time.monotonic() + cooldown,
+        )
+    return cooldown
 
 
 def _number(value, field, *, minimum=None, maximum=None, allow_none=False):
@@ -111,14 +211,34 @@ class OpenMeteoClient:
         self.timeout = timeout
 
     def _get_json(self, url, params):
-        try:
-            response = self.session.get(url, params=params, timeout=self.timeout)
-        except requests.RequestException as exc:
-            raise WeatherProviderUnavailable(
-                'The weather provider could not be reached. Please try again.'
-            ) from exc
+        retry_after = None
+        cooldown = None
+        if url == FORECAST_URL:
+            with _FORECAST_REQUEST_LOCK:
+                _check_provider_cooldown()
+                response = self._request(url, params)
+                if response.status_code == 429:
+                    retry_after = response.headers.get('Retry-After')
+                    cooldown = _start_provider_cooldown(retry_after)
+        else:
+            response = self._request(url, params)
+            if response.status_code == 429:
+                retry_after = response.headers.get('Retry-After')
 
-        if response.status_code == 429 or response.status_code >= 500:
+        if response.status_code == 429:
+            logger.warning(
+                "Open-Meteo returned HTTP 429 for %s; Retry-After=%r; "
+                "cooldown=%s seconds; body=%r",
+                url,
+                _safe_header_value(retry_after),
+                cooldown,
+                _safe_error_body(response),
+            )
+            raise WeatherProviderUnavailable(
+                'The weather provider is temporarily unavailable. Please try again.'
+            )
+
+        if response.status_code >= 500:
             logger.warning(
                 "Open-Meteo returned HTTP %s for %s",
                 response.status_code,
@@ -154,6 +274,15 @@ class OpenMeteoClient:
             )
             raise WeatherProviderError(message)
         return payload
+
+    def _request(self, url, params):
+        try:
+            response = self.session.get(url, params=params, timeout=self.timeout)
+        except requests.RequestException as exc:
+            raise WeatherProviderUnavailable(
+                'The weather provider could not be reached. Please try again.'
+            ) from exc
+        return response
 
     @staticmethod
     def _coordinates(latitude, longitude):

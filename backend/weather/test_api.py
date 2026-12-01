@@ -9,7 +9,13 @@ from django.test import TestCase
 from django.urls import reverse
 
 from .models import RiskLevel, WeatherRecord
-from .views import WEATHER_CACHE_TTL, _get_cached_weather_bundle, _weather_cache_key
+from .views import (
+    WEATHER_CACHE_TTL,
+    WEATHER_STALE_CACHE_TTL,
+    _get_cached_weather_bundle,
+    _stale_weather_cache_key,
+    _weather_cache_key,
+)
 from .services.open_meteo import (
     CityNotFoundError,
     WeatherProviderError,
@@ -225,10 +231,10 @@ class WeatherApiTests(TestCase):
                 _get_cached_weather_bundle(28.6, 77.2, 4)
 
         self.assertEqual(client_class.return_value.get_weather_bundle.call_count, 4)
-        self.assertEqual(cache_set.call_count, 4)
-        self.assertTrue(
-            all(call.kwargs['timeout'] == WEATHER_CACHE_TTL for call in cache_set.call_args_list)
-        )
+        self.assertEqual(cache_set.call_count, 8)
+        timeouts = [call.kwargs['timeout'] for call in cache_set.call_args_list]
+        self.assertEqual(timeouts.count(WEATHER_CACHE_TTL), 4)
+        self.assertEqual(timeouts.count(WEATHER_STALE_CACHE_TTL), 4)
         self.assertNotEqual(
             _weather_cache_key(28.6, 77.2, 5),
             _weather_cache_key(28.7, 77.2, 5),
@@ -279,6 +285,50 @@ class WeatherApiTests(TestCase):
             )
 
         self.assertEqual(response.status_code, 503)
+
+    def test_provider_failure_serves_last_successful_stale_bundle(self):
+        bundle = {
+            'latitude': 28.6,
+            'longitude': 77.2,
+            'timezone': {'name': 'Asia/Kolkata'},
+            'forecast_days': 5,
+            'current': {
+                'time': '2026-06-01T17:30',
+                'temperature_c': 32.22,
+                'relative_humidity_percent': 70.0,
+                'apparent_temperature_c': 35.0,
+                'wind_speed_kmh': 5.0,
+                'weather_code': 2,
+                'is_day': True,
+            },
+            'hourly': [],
+            'daily': [],
+        }
+        key = _weather_cache_key(28.6, 77.2, 5)
+        with patch('weather.views.OpenMeteoClient') as client_class:
+            client_class.return_value.get_weather_bundle.return_value = bundle
+            _get_cached_weather_bundle(28.6, 77.2, 5)
+            cache.set(key, bundle, timeout=-1)
+            client_class.return_value.get_weather_bundle.side_effect = (
+                WeatherProviderUnavailable('Temporarily unavailable.')
+            )
+
+            with self.assertLogs('weather.views', level='WARNING') as logs:
+                response = self.client.get(
+                    reverse('weather:current'),
+                    {'latitude': '28.6', 'longitude': '77.2'},
+                )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()['current']['temperature_c'],
+            bundle['current']['temperature_c'],
+        )
+        self.assertTrue(any('Serving stale weather bundle' in line for line in logs.output))
+        self.assertEqual(
+            cache.get(_stale_weather_cache_key(key)),
+            bundle,
+        )
 
     def test_forecast_rejects_invalid_day_count(self):
         with patch('weather.views.OpenMeteoClient') as client_class:
