@@ -1,4 +1,3 @@
-from asyncio.log import logger
 from datetime import date, datetime
 from decimal import Decimal
 import math
@@ -32,6 +31,7 @@ CURRENT_VARIABLES = (
     'weather_code',
     'is_day',
 )
+DEFAULT_FORECAST_DAYS = 5
 
 
 class WeatherServiceError(Exception):
@@ -248,7 +248,48 @@ class OpenMeteoClient:
         )
         current = _required_mapping(payload.get('current'), 'current conditions')
         timezone_data = self._timezone(payload)
-        current_data = {
+        current_data = self._parse_current(current)
+        return {
+            'latitude': self._number_in_payload(payload, 'latitude', -90, 90),
+            'longitude': self._number_in_payload(payload, 'longitude', -180, 180),
+            'timezone': timezone_data,
+            'current': current_data,
+        }
+
+    def get_weather_bundle(self, latitude, longitude, *, days=DEFAULT_FORECAST_DAYS):
+        """Fetch and validate current, hourly, and daily weather in one request."""
+        latitude, longitude = self._coordinates(latitude, longitude)
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 16:
+            raise InvalidWeatherRequest('Forecast days must be between 1 and 16.')
+
+        payload = self._get_json(
+            FORECAST_URL,
+            {
+                'latitude': latitude,
+                'longitude': longitude,
+                'current': ','.join(CURRENT_VARIABLES),
+                'hourly': ','.join(HOURLY_VARIABLES),
+                'daily': ','.join(DAILY_VARIABLES),
+                'forecast_days': days,
+                'timezone': 'auto',
+                'temperature_unit': 'celsius',
+                'wind_speed_unit': 'kmh',
+            },
+        )
+        current = _required_mapping(payload.get('current'), 'current conditions')
+        return {
+            'latitude': self._number_in_payload(payload, 'latitude', -90, 90),
+            'longitude': self._number_in_payload(payload, 'longitude', -180, 180),
+            'timezone': self._timezone(payload),
+            'current': self._parse_current(current),
+            'forecast_days': days,
+            'hourly': self._hourly_forecast(payload, days),
+            'daily': self._daily_forecast(payload, days),
+        }
+
+    @classmethod
+    def _parse_current(cls, current):
+        return {
             'time': _validate_time(current.get('time'), 'current timestamp'),
             'temperature_c': _number(
                 current.get('temperature_2m'),
@@ -278,13 +319,7 @@ class OpenMeteoClient:
                 current.get('weather_code'),
                 'current weather code',
             ),
-            'is_day': self._is_day(current.get('is_day')),
-        }
-        return {
-            'latitude': self._number_in_payload(payload, 'latitude', -90, 90),
-            'longitude': self._number_in_payload(payload, 'longitude', -180, 180),
-            'timezone': timezone_data,
-            'current': current_data,
+            'is_day': cls._is_day(current.get('is_day')),
         }
 
     def get_forecast(self, latitude, longitude, *, days=5):

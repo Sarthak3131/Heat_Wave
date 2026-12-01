@@ -7,6 +7,7 @@ import requests
 
 from .services.open_meteo import (
     CityNotFoundError,
+    CURRENT_VARIABLES,
     DAILY_VARIABLES,
     FORECAST_URL,
     GEOCODING_URL,
@@ -160,6 +161,73 @@ class OpenMeteoClientTests(TestCase):
 
         with self.assertRaises(WeatherProviderError):
             self.client.get_current_weather(10, 20)
+
+    def test_weather_bundle_parses_current_hourly_and_daily_data_in_one_request(self):
+        days = 2
+        dates = ['2026-06-01', '2026-06-02']
+        self.session.get.return_value = FakeResponse(
+            {
+                'latitude': 28.6,
+                'longitude': 77.2,
+                'timezone': 'Asia/Kolkata',
+                'timezone_abbreviation': 'IST',
+                'utc_offset_seconds': 19800,
+                'current': {
+                    'time': '2026-06-01T17:30',
+                    'temperature_2m': 42.5,
+                    'relative_humidity_2m': 55,
+                    'apparent_temperature': 45.1,
+                    'wind_speed_10m': 12.3,
+                    'weather_code': 2,
+                    'is_day': 1,
+                },
+                'hourly': {
+                    'time': ['2026-06-01T00:00'],
+                    'temperature_2m': [30],
+                    'relative_humidity_2m': [70],
+                    'apparent_temperature': [34],
+                    'wind_speed_10m': [4],
+                    'weather_code': [2],
+                },
+                'daily': {
+                    'time': dates,
+                    'temperature_2m_max': [40, 41],
+                    'temperature_2m_min': [28, 29],
+                    'sunrise': [f'{day}T05:30' for day in dates],
+                    'sunset': [f'{day}T18:30' for day in dates],
+                    'weather_code': [2, 3],
+                },
+            }
+        )
+
+        result = self.client.get_weather_bundle(28.6, 77.2, days=days)
+
+        self.assertEqual(result['current']['temperature_c'], 42.5)
+        self.assertEqual(result['current']['is_day'], True)
+        self.assertEqual(result['hourly'][0]['apparent_temperature_c'], 34.0)
+        self.assertEqual(result['daily'][0]['temperature_min_c'], 28.0)
+        self.assertEqual(result['daily'][0]['sunrise'], '2026-06-01T05:30')
+        self.session.get.assert_called_once()
+        _, kwargs = self.session.get.call_args
+        self.assertEqual(kwargs['params']['current'], ','.join(CURRENT_VARIABLES))
+        self.assertEqual(kwargs['params']['hourly'], ','.join(HOURLY_VARIABLES))
+        self.assertEqual(kwargs['params']['daily'], ','.join(DAILY_VARIABLES))
+        self.assertEqual(kwargs['params']['forecast_days'], days)
+
+    def test_weather_bundle_rejects_invalid_current_data(self):
+        self.session.get.return_value = FakeResponse(
+            {
+                'latitude': 10,
+                'longitude': 20,
+                'timezone': 'Etc/UTC',
+                'timezone_abbreviation': 'GMT',
+                'utc_offset_seconds': 0,
+                'current': {'time': 'invalid'},
+            }
+        )
+
+        with self.assertRaises(WeatherProviderError):
+            self.client.get_weather_bundle(10, 20)
 
     def test_forecast_returns_aligned_hourly_and_five_daily_series(self):
         start = date(2026, 6, 1)

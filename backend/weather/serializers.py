@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from .models import RiskLevel, WeatherRecord
+from .services.open_meteo import DEFAULT_FORECAST_DAYS
 
 
 class CitySearchSerializer(serializers.Serializer):
@@ -23,7 +24,11 @@ class CoordinateQuerySerializer(serializers.Serializer):
 
 
 class ForecastQuerySerializer(CoordinateQuerySerializer):
-    days = serializers.IntegerField(min_value=1, max_value=16, default=5)
+    days = serializers.IntegerField(
+        min_value=1,
+        max_value=16,
+        default=DEFAULT_FORECAST_DAYS,
+    )
 
 
 class CityFilterSerializer(serializers.Serializer):

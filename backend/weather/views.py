@@ -1,3 +1,7 @@
+from copy import deepcopy
+from threading import Lock
+
+from django.core.cache import cache
 from django.db.models import Avg, Count, Max, Min
 from rest_framework import status
 from rest_framework.permissions import AllowAny
@@ -16,11 +20,39 @@ from .serializers import (
 from .services.heat_index import assess_heat_risk
 from .services.open_meteo import (
     CityNotFoundError,
+    DEFAULT_FORECAST_DAYS,
     InvalidWeatherRequest,
     OpenMeteoClient,
     WeatherProviderError,
     WeatherProviderUnavailable,
 )
+
+WEATHER_CACHE_TTL = 600
+_weather_cache_miss_lock = Lock()
+
+
+def _weather_cache_key(latitude, longitude, days):
+    return 'weather-bundle:{:.6f}:{:.6f}:{}'.format(
+        float(latitude),
+        float(longitude),
+        days,
+    )
+
+
+def _get_cached_weather_bundle(latitude, longitude, days):
+    key = _weather_cache_key(latitude, longitude, days)
+    bundle = cache.get(key)
+    if bundle is None:
+        with _weather_cache_miss_lock:
+            bundle = cache.get(key)
+            if bundle is None:
+                bundle = OpenMeteoClient().get_weather_bundle(
+                    latitude,
+                    longitude,
+                    days=days,
+                )
+                cache.set(key, bundle, timeout=WEATHER_CACHE_TTL)
+    return deepcopy(bundle)
 
 
 def _service_error_response(error):
@@ -99,9 +131,10 @@ class CurrentWeatherView(APIView):
         serializer.is_valid(raise_exception=True)
         values = serializer.validated_data
         try:
-            weather = OpenMeteoClient().get_current_weather(
+            bundle = _get_cached_weather_bundle(
                 values['latitude'],
                 values['longitude'],
+                DEFAULT_FORECAST_DAYS,
             )
         except (
             InvalidWeatherRequest,
@@ -110,6 +143,12 @@ class CurrentWeatherView(APIView):
             WeatherProviderError,
         ) as error:
             return _service_error_response(error)
+        weather = {
+            'latitude': bundle['latitude'],
+            'longitude': bundle['longitude'],
+            'timezone': bundle['timezone'],
+            'current': bundle['current'],
+        }
         current = weather['current']
         current['heat_risk'] = _heat_risk(
             current['temperature_c'],
@@ -127,10 +166,10 @@ class ForecastView(APIView):
         serializer.is_valid(raise_exception=True)
         values = serializer.validated_data
         try:
-            forecast = OpenMeteoClient().get_forecast(
+            bundle = _get_cached_weather_bundle(
                 values['latitude'],
                 values['longitude'],
-                days=values['days'],
+                values['days'],
             )
         except (
             InvalidWeatherRequest,
@@ -139,6 +178,14 @@ class ForecastView(APIView):
             WeatherProviderError,
         ) as error:
             return _service_error_response(error)
+        forecast = {
+            'latitude': bundle['latitude'],
+            'longitude': bundle['longitude'],
+            'timezone': bundle['timezone'],
+            'forecast_days': bundle['forecast_days'],
+            'hourly': bundle['hourly'],
+            'daily': bundle['daily'],
+        }
         for hour in forecast['hourly']:
             hour['heat_risk'] = _heat_risk(
                 hour['temperature_c'],

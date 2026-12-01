@@ -1,11 +1,15 @@
 from datetime import datetime, timezone as datetime_timezone
 from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor
+import time
 from unittest.mock import patch
 
+from django.core.cache import cache
 from django.test import TestCase
 from django.urls import reverse
 
 from .models import RiskLevel, WeatherRecord
+from .views import WEATHER_CACHE_TTL, _get_cached_weather_bundle, _weather_cache_key
 from .services.open_meteo import (
     CityNotFoundError,
     WeatherProviderError,
@@ -14,6 +18,9 @@ from .services.open_meteo import (
 
 
 class WeatherApiTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
     def test_city_search_returns_provider_results(self):
         results = [{'name': 'New Delhi', 'latitude': 28.6, 'longitude': 77.2}]
         with patch('weather.views.OpenMeteoClient') as client_class:
@@ -66,9 +73,12 @@ class WeatherApiTests(TestCase):
                 'weather_code': 2,
                 'is_day': True,
             },
+            'forecast_days': 5,
+            'hourly': [],
+            'daily': [],
         }
         with patch('weather.views.OpenMeteoClient') as client_class:
-            client_class.return_value.get_current_weather.return_value = (
+            client_class.return_value.get_weather_bundle.return_value = (
                 provider_result
             )
 
@@ -86,9 +96,10 @@ class WeatherApiTests(TestCase):
             response.json()['current']['heat_risk']['risk_level'],
             RiskLevel.DANGER,
         )
-        client_class.return_value.get_current_weather.assert_called_once_with(
+        client_class.return_value.get_weather_bundle.assert_called_once_with(
             Decimal('28.6'),
             Decimal('77.2'),
+            days=5,
         )
 
     def test_current_weather_rejects_bad_coordinates_before_provider_call(self):
@@ -103,7 +114,7 @@ class WeatherApiTests(TestCase):
 
     def test_current_weather_maps_provider_payload_failure(self):
         with patch('weather.views.OpenMeteoClient') as client_class:
-            client_class.return_value.get_current_weather.side_effect = (
+            client_class.return_value.get_weather_bundle.side_effect = (
                 WeatherProviderError('Invalid response.')
             )
             response = self.client.get(
@@ -119,6 +130,7 @@ class WeatherApiTests(TestCase):
             'longitude': 77.2,
             'timezone': {'name': 'Asia/Kolkata'},
             'forecast_days': 2,
+            'current': {},
             'hourly': [
                 {
                     'time': '2026-06-01T12:00',
@@ -129,7 +141,7 @@ class WeatherApiTests(TestCase):
             'daily': [],
         }
         with patch('weather.views.OpenMeteoClient') as client_class:
-            client_class.return_value.get_forecast.return_value = result
+            client_class.return_value.get_weather_bundle.return_value = result
 
             response = self.client.get(
                 reverse('weather:forecast'),
@@ -145,11 +157,128 @@ class WeatherApiTests(TestCase):
             response.json()['hourly'][0]['heat_risk']['risk_level'],
             RiskLevel.DANGER,
         )
-        client_class.return_value.get_forecast.assert_called_once_with(
+        client_class.return_value.get_weather_bundle.assert_called_once_with(
             Decimal('28.6'),
             Decimal('77.2'),
             days=2,
         )
+
+    def test_current_and_forecast_share_the_cached_bundle(self):
+        bundle = {
+            'latitude': 28.6,
+            'longitude': 77.2,
+            'timezone': {'name': 'Asia/Kolkata'},
+            'forecast_days': 5,
+            'current': {
+                'time': '2026-06-01T17:30',
+                'temperature_c': 32.22,
+                'relative_humidity_percent': 70.0,
+                'apparent_temperature_c': 35.0,
+                'wind_speed_kmh': 5.0,
+                'weather_code': 2,
+                'is_day': True,
+            },
+            'hourly': [
+                {
+                    'time': '2026-06-01T12:00',
+                    'temperature_c': 32.22,
+                    'relative_humidity_percent': 70.0,
+                }
+            ],
+            'daily': [],
+        }
+        with patch('weather.views.OpenMeteoClient') as client_class:
+            client_class.return_value.get_weather_bundle.return_value = bundle
+            current_response = self.client.get(
+                reverse('weather:current'),
+                {'latitude': '28.6', 'longitude': '77.2'},
+            )
+            forecast_response = self.client.get(
+                reverse('weather:forecast'),
+                {'latitude': '28.6', 'longitude': '77.2'},
+            )
+
+        self.assertEqual(current_response.status_code, 200)
+        self.assertEqual(
+            set(current_response.json()),
+            {'latitude', 'longitude', 'timezone', 'current'},
+        )
+        self.assertEqual(forecast_response.status_code, 200)
+        self.assertEqual(
+            set(forecast_response.json()),
+            {'latitude', 'longitude', 'timezone', 'forecast_days', 'hourly', 'daily'},
+        )
+        client_class.return_value.get_weather_bundle.assert_called_once_with(
+            Decimal('28.6'),
+            Decimal('77.2'),
+            days=5,
+        )
+
+    def test_weather_bundle_cache_uses_coordinates_and_days_and_ten_minute_ttl(self):
+        bundle = {'forecast_days': 5}
+        with patch('weather.views.OpenMeteoClient') as client_class:
+            client_class.return_value.get_weather_bundle.return_value = bundle
+            with patch('weather.views.cache.set', wraps=cache.set) as cache_set:
+                _get_cached_weather_bundle(28.6, 77.2, 5)
+                _get_cached_weather_bundle(28.7, 77.2, 5)
+                _get_cached_weather_bundle(28.6, 77.3, 5)
+                _get_cached_weather_bundle(28.6, 77.2, 4)
+
+        self.assertEqual(client_class.return_value.get_weather_bundle.call_count, 4)
+        self.assertEqual(cache_set.call_count, 4)
+        self.assertTrue(
+            all(call.kwargs['timeout'] == WEATHER_CACHE_TTL for call in cache_set.call_args_list)
+        )
+        self.assertNotEqual(
+            _weather_cache_key(28.6, 77.2, 5),
+            _weather_cache_key(28.7, 77.2, 5),
+        )
+        self.assertNotEqual(
+            _weather_cache_key(28.6, 77.2, 5),
+            _weather_cache_key(28.6, 77.2, 4),
+        )
+
+    def test_expired_weather_bundle_triggers_a_fresh_upstream_request(self):
+        bundle = {'forecast_days': 5}
+        key = _weather_cache_key(28.6, 77.2, 5)
+        with patch('weather.views.OpenMeteoClient') as client_class:
+            client_class.return_value.get_weather_bundle.return_value = bundle
+            _get_cached_weather_bundle(28.6, 77.2, 5)
+            cache.set(key, bundle, timeout=-1)
+            _get_cached_weather_bundle(28.6, 77.2, 5)
+
+        self.assertEqual(client_class.return_value.get_weather_bundle.call_count, 2)
+
+    def test_concurrent_cache_misses_fetch_upstream_once(self):
+        bundle = {'forecast_days': 5}
+        with patch('weather.views.OpenMeteoClient') as client_class:
+            def slow_fetch(*args, **kwargs):
+                time.sleep(0.05)
+                return bundle
+
+            client_class.return_value.get_weather_bundle.side_effect = slow_fetch
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                results = list(
+                    executor.map(
+                        lambda _index: _get_cached_weather_bundle(28.6, 77.2, 5),
+                        range(8),
+                    )
+                )
+
+        self.assertEqual(client_class.return_value.get_weather_bundle.call_count, 1)
+        self.assertEqual(results, [bundle] * 8)
+
+    def test_rate_limited_combined_weather_request_returns_503(self):
+        with patch('weather.views.OpenMeteoClient') as client_class:
+            client_class.return_value.get_weather_bundle.side_effect = (
+                WeatherProviderUnavailable('Temporarily unavailable.')
+            )
+            response = self.client.get(
+                reverse('weather:current'),
+                {'latitude': '28.6', 'longitude': '77.2'},
+            )
+
+        self.assertEqual(response.status_code, 503)
 
     def test_forecast_rejects_invalid_day_count(self):
         with patch('weather.views.OpenMeteoClient') as client_class:
